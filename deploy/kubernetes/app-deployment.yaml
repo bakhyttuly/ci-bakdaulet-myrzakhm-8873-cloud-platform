@@ -1,69 +1,73 @@
 apiVersion: apps/v1
 kind: Deployment
-
 metadata:
   name: volunteer-app
   labels:
     app: volunteer-app
-
 spec:
   replicas: 2
-
   selector:
     matchLabels:
       app: volunteer-app
-
   template:
     metadata:
       labels:
         app: volunteer-app
-
     spec:
+      imagePullSecrets:
+        - name: ecr-cred
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: volunteer-app
       containers:
         - name: volunteer-app
-          image: volunteer-app:latest
+          image: 749953620222.dkr.ecr.us-east-1.amazonaws.com/ci-bakdaulet-myrzakhm-8873-app:445848f
           imagePullPolicy: IfNotPresent
-
+          securityContext:
+            allowPrivilegeEscalation: false
           ports:
             - containerPort: 8000
-
           envFrom:
             - configMapRef:
                 name: volunteer-app-config
-
           env:
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: volunteer-app-secrets
                   key: db-password
-
+            - name: DB_URL
+              value: "postgresql+psycopg://app_rw:$(DB_PASSWORD)@10.139.21.15:5432/campus"
             - name: SECRET_KEY
               valueFrom:
                 secretKeyRef:
                   name: volunteer-app-secrets
                   key: secret-key
-
             - name: CLICKHOUSE_URL
               valueFrom:
                 secretKeyRef:
                   name: volunteer-app-secrets
                   key: clickhouse-url
-
+                  optional: true
           readinessProbe:
             httpGet:
               path: /readyz
               port: 8000
             initialDelaySeconds: 15
             periodSeconds: 10
-
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8000
             initialDelaySeconds: 20
             periodSeconds: 15
-
           resources:
             requests:
               cpu: 100m

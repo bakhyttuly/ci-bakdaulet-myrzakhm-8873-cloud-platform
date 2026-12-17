@@ -397,6 +397,7 @@ resource "aws_instance" "k3s_server" {
   subnet_id                   = aws_subnet.public[0].id
   associate_public_ip_address = true
   vpc_security_group_ids      = [aws_security_group.k3s.id]
+  iam_instance_profile        = "LabInstanceProfile"
 
   user_data = templatefile("${path.module}/k3s-server.sh", {
     k3s_token = random_password.k3s_token.result
@@ -427,6 +428,7 @@ resource "aws_instance" "k3s_worker" {
   subnet_id                   = aws_subnet.public[(count.index + 1) % 2].id
   associate_public_ip_address = true
   vpc_security_group_ids      = [aws_security_group.k3s.id]
+  iam_instance_profile        = "LabInstanceProfile"
 
   user_data = templatefile("${path.module}/k3s-worker.sh", {
     server_ip = aws_instance.k3s_server.private_ip
@@ -467,6 +469,7 @@ resource "aws_instance" "postgres" {
   instance_type          = "t3.small"
   subnet_id              = aws_subnet.db[0].id
   vpc_security_group_ids = [aws_security_group.postgres.id]
+  iam_instance_profile   = "LabInstanceProfile"
 
   user_data = templatefile("${path.module}/postgres-setup.sh", {
     postgres_password = random_password.postgres.result
@@ -488,6 +491,7 @@ resource "aws_instance" "clickhouse" {
   instance_type          = "t3.small"
   subnet_id              = aws_subnet.db[1].id
   vpc_security_group_ids = [aws_security_group.clickhouse.id]
+  iam_instance_profile   = "LabInstanceProfile"
 
   user_data = templatefile("${path.module}/clickhouse-setup.sh", {
     clickhouse_password = random_password.clickhouse.result
