@@ -40,13 +40,12 @@ jobs:
       - name: Build image (tag = git SHA)
         run: docker build -t volunteer-app:${{ github.sha }} .
       - name: Trivy image scan (fail on HIGH/CRITICAL that have a fix)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: volunteer-app:${{ github.sha }}
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.58.0 image \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            volunteer-app:${{ github.sha }}
 
   iac-checks:
     runs-on: ubuntu-latest
@@ -60,10 +59,6 @@ jobs:
           terraform init -backend=false
           terraform validate
       - name: Trivy IaC scan (report only)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          scan-type: config
-          scan-ref: .
-          format: table
-          severity: HIGH,CRITICAL
-          exit-code: "0"
+        run: |
+          docker run --rm -v "$PWD":/src aquasec/trivy:0.58.0 config \
+            --severity HIGH,CRITICAL --exit-code 0 /src
