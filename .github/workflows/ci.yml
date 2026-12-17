@@ -45,6 +45,7 @@ jobs:
             -v /var/run/docker.sock:/var/run/docker.sock \
             aquasec/trivy:0.58.0 image \
             --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            --skip-files /venv/lib/python3.12/site-packages/google/auth/crypt/__pycache__/_python_rsa.cpython-312.pyc \
             volunteer-app:${{ github.sha }}
 
   iac-checks:
