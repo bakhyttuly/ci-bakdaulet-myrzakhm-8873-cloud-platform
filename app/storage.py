@@ -24,6 +24,9 @@ class LocalStorage:
     def check(self) -> bool:
         return self.root.is_dir()
 
+    def url(self, key: str, filename: str, expires: int) -> str | None:
+        return None
+
 
 class S3Storage:
     def __init__(self, bucket: str):
@@ -45,6 +48,17 @@ class S3Storage:
         except Exception:
             return False
 
+    def url(self, key: str, filename: str, expires: int) -> str | None:
+        return self.client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": key,
+                "ResponseContentDisposition": f'attachment; filename="{filename}"',
+            },
+            ExpiresIn=expires,
+        )
+
 
 class GCSStorage:
     def __init__(self, bucket: str):
@@ -63,6 +77,9 @@ class GCSStorage:
             return self.bucket.exists()
         except Exception:
             return False
+
+    def url(self, key: str, filename: str, expires: int) -> str | None:
+        return None  # not used on the AWS track
 
 
 def make_storage(backend: str, bucket: str):

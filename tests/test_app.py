@@ -86,3 +86,29 @@ def test_secrets_from_files(tmp_path, monkeypatch):
     assert s.secret_key == GOOD_KEY
     assert s.db_url == "postgresql+psycopg://app_rw:p%40ss%2Fword@db:5432/campus"
     assert s.db_engine == "postgresql"
+
+
+# --- my variant: password policy (min 14, symbol required) and signed URLs ---
+MIN_LENGTH = 14
+
+
+def test_weak_passwords_rejected():
+    assert not check_password("Short1!", MIN_LENGTH)["ok"]  # too short
+    assert not check_password("NoSymbolsHere123", MIN_LENGTH)["ok"]  # no symbol
+    assert not check_password("password123", MIN_LENGTH)["ok"]  # common
+
+
+def test_strong_password_accepted():
+    assert check_password("Volunteer-Shift-2026!", MIN_LENGTH)["ok"]
+
+
+def test_app_default_min_length_is_14(client):
+    r = client.post("/api/admin/check-password", json={"password": "Abcdefgh12!x"})  # 12 chars
+    assert r.json()["min_length"] == 14
+    assert r.json()["ok"] is False
+
+
+def test_attachment_url_needs_s3(client):
+    item_id = client.post("/api/items", json={"title": "shift"}).json()["id"]
+    client.post(f"/api/items/{item_id}/attachment", files={"file": ("a.txt", b"hi", "text/plain")})
+    assert client.get(f"/api/items/{item_id}/attachment-url").status_code == 501
