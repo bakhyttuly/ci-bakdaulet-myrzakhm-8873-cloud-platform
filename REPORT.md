@@ -47,7 +47,7 @@
 
 ![Architecture](docs/img/architecture.png)
 
-Traffic path: internet -> Application Load Balancer (HTTP :80) -> NodePort 30080 on the two worker nodes -> Service -> application pods (two replicas, spread across zones) -> PostgreSQL VM in a DB subnet. Supporting services: ECR (image registry), S3 bucket (backups and attachments), NAT gateway (outbound traffic from private tiers), CloudWatch alarms + SNS topic, GitHub Actions (CI).
+Traffic path: internet -> Application Load Balancer (HTTP :80 and HTTPS :443 with a self-signed certificate) -> NodePort 30080 on the two worker nodes -> Service -> application pods (two replicas, spread across zones) -> PostgreSQL VM in a DB subnet. Supporting services: ECR (image registry), S3 bucket (backups and attachments), NAT gateway (outbound traffic from private tiers), CloudWatch alarms + SNS topic, GitHub Actions (CI).
 
 ### 2.2 Shared responsibility
 
@@ -102,6 +102,14 @@ Context: time and cost (a NAT gateway for private nodes is billed hourly). Decis
 
 **Evidence:** `docs/img/03-postgres-sg.png` shows the Postgres group with port 5432 allowed only from the k3s security group (`FromCidr: []`), so the database is not reachable from the internet or from the public tier except via the cluster group.
 
+**DB reachability tests.** (1) Both database VMs have no public IP (`PublicIp: None`) and a TCP connect to `10.139.21.15:5432` from my laptop over the internet fails (`docs/img/46-db-no-public-ip.png`). (2) From the ClickHouse VM, which sits in the same DB subnet tier but is not in the k3s security group, a connect to the database on 5432 is blocked by the security group (`docs/img/47-db-blocked-clickhouse.png`). (3) From the k3s server the same connect succeeds (`docs/img/48-db-open-k3s.png`). The tests use the replica `10.139.22.168`, because the original primary was stopped after the failover drill. So the database is reachable only from the app tier by security-group reference.
+
+![DB VMs without public IP, port unreachable from the internet](docs/img/46-db-no-public-ip.png)
+
+![5432 blocked from the ClickHouse VM](docs/img/47-db-blocked-clickhouse.png)
+
+![5432 open from the k3s node](docs/img/48-db-open-k3s.png)
+
 
 **Evidence**
 
@@ -116,6 +124,18 @@ Context: time and cost (a NAT gateway for private nodes is billed hourly). Decis
 - **HPA:** CPU target 70 %, min 2, max 6 (`docs/img/06-hpa.png`).
 - **Rolling update and rollback:** `kubectl rollout restart` and `kubectl rollout undo` on the Deployment; `kubectl rollout history` shows revisions 1 and 2 (`docs/img/07-rollout.png`). Note: this was a restart, not a new image tag, so the `undo` message about `last-applied-configuration` is expected and harmless.
 - **Node drill:** `kubectl drain ip-10-139-1-134` evicted a pod, which was rescheduled onto `ip-10-139-1-125`; both pods returned to `1/1` and the site stayed available through the second replica (`docs/img/08-drain.png`, `docs/img/08b-drain-pods.png`). This was a node drain, not a full zone failure.
+- **Zone-worker loss drill (node VM stopped):** I stopped the worker VM in us-east-1b (`aws ec2 stop-instances`, 01:09:39 UTC, `docs/img/49-zone-stop-node.png`). A loop of 30 requests through the ALB returned **29 x HTTP 200 and one HTTP 504** (the load balancer briefly still sent a request to the stopped node), and `kubectl get nodes` showed `ip-10-139-2-224` as `NotReady` in zone 1b (`docs/img/50-zone-site-answers.png`). Kubernetes marks the pods of a dead node for eviction only after the default 5 minute toleration, so the second replica on the 1a node kept serving meanwhile.
+- **Node replacement by Terraform:** the next `terraform apply` (run to add the HTTPS listener) reported `6 added, 2 changed, 2 destroyed` and also replaced the stopped worker with a new instance (launch time 01:18 UTC, `docs/img/51-node-replaced-ec2.png`); I did not review why Terraform chose to replace it before confirming the apply. The new node `ip-10-139-2-128` joined k3s by itself within about a minute, but had no zone label, so the third pod stayed `Pending` (the topology spread rule needs the label) until I ran `kubectl label node ... topology.kubernetes.io/zone=us-east-1b` and deleted the stale node object. Afterwards three nodes were `Ready` (two in 1a, one in 1b) and two pods `Running` on different zones (`docs/img/52-new-node-https.png`, `docs/img/53-cluster-recovered.png`). This matches the course text for `k3s-fixed-3-nodes`: node replacement is done by re-applying Terraform. Gap: the zone label is still manual and should be set in the k3s join script with `--node-label`.
+
+![Stopping the 1b worker VM](docs/img/49-zone-stop-node.png)
+
+![30 requests: 29 x 200 and one 504; node NotReady](docs/img/50-zone-site-answers.png)
+
+![New worker launched by Terraform](docs/img/51-node-replaced-ec2.png)
+
+![New node joined, HTTPS readyz OK](docs/img/52-new-node-https.png)
+
+![Cluster recovered: 3 nodes, pods on two zones](docs/img/53-cluster-recovered.png)
 
 
 **Evidence**
@@ -141,8 +161,10 @@ Context: time and cost (a NAT gateway for private nodes is billed hourly). Decis
 - **Load balancer:** ALB `ci-bakdaulet-myrzakhm-8873-alb`, listener HTTP :80 -> target group `volunteer-app-tg` (port 30080, health check `/readyz`), targets: the two worker nodes. The application answers through the ALB (`docs/img/01-alb-app.png`, `docs/img/09-readyz.png`: `{"ready":true,"checks":{"db":true,"storage":true}}`).
 - **Scaling policy and traffic pattern:** HPA on CPU 70 %, between 2 and 6 replicas, matches `scheduled-peaks`: a low baseline of 2 pods and a quick scale-out for predictable bursts. A time-based scale-up before the peak (CronJob or scheduled scaling) was **not** implemented. Node-level scaling does not exist because the cluster has a fixed three nodes.
 - **Load test:** a busybox `load` Deployment with three replicas generated requests; HPA showed `cpu 166%/70%` and scaled to the maximum of 6 replicas, spread over all three nodes (`docs/img/10-hpa-load.png`, `docs/img/10b-load-pods.png`). The scale-in back to 2 replicas and latency/request graphs were not captured.
-- **Self-healing:** pod rescheduling after `drain` is demonstrated (section 4). Killing a pod and terminating a node VM were **not** demonstrated.
-- **HTTPS:** not implemented. Only an HTTP listener exists; planned: self-signed certificate imported into ACM/IAM and an HTTPS listener on 443.
+- **Self-healing:** after `drain` pods are rescheduled (section 4). Pod kill: I deleted one of the two pods with `kubectl delete pod`; while it was being replaced, six requests through the ALB all returned HTTP 200 and a new pod (12 s old) appeared and went through its readiness probe (`docs/img/44-pod-kill.png`). A node VM was stopped (not terminated) and replaced by Terraform, see section 4.
+
+![Pod deleted, site keeps answering 200, new pod created](docs/img/44-pod-kill.png)
+- **HTTPS:** `terraform/https.tf` generates a self-signed certificate (`tls_self_signed_cert`, RSA 2048, valid one year, CN = ALB DNS name), imports it into ACM and adds an HTTPS listener on port 443 (policy `ELBSecurityPolicy-TLS13-1-2-2021-06`) forwarding to the same target group. `curl -k https://<alb>/readyz` returns `{"ready":true,"checks":{"db":true,"storage":true}}` (`docs/img/52-new-node-https.png`). Because the certificate is self-signed, browsers show a warning; with a real domain I would use a free ACM-issued certificate instead. The private key of the demo certificate is in the Terraform state (kept local and gitignored), and port 80 is not yet redirected to HTTPS.
 
 
 **Evidence**
@@ -156,7 +178,9 @@ Context: time and cost (a NAT gateway for private nodes is billed hourly). Decis
 ## 6. Storage
 
 - **Bucket `ci-bakdaulet-myrzakhm-8873-bucket`:** versioning Enabled, Block Public Access all four settings true, SSE-S3 (AES256) default encryption, lifecycle rules: (1) non-current versions expire after 7 days and objects move to STANDARD_IA after 30 days; (2) prefix `backups/` expires after 7 days (`docs/img/11-s3-settings.png`).
-- **Presigned URLs:** the application code implements presigned attachment URLs, but the running cluster uses `STORAGE_BACKEND=local`, so S3 presigned URLs were **not** shown working or expiring in the deployed environment.
+- **Presigned URLs:** the application code implements presigned attachment URLs, but the running cluster uses `STORAGE_BACKEND=local`. I therefore demonstrated the mechanism directly with the AWS CLI: an object `attachments/att.txt` was uploaded and `aws s3 presign --expires-in 20` produced a link that returned HTTP 200 immediately and **HTTP 403 after 25 seconds**, while Block Public Access stays on (`docs/img/45-presigned.png`). The deployed app itself does not use S3 yet.
+
+![Presigned URL: 200 before expiry, 403 after](docs/img/45-presigned.png)
 - **DB data disk / snapshots:** **not done.** PostgreSQL data lives on the instance root volume; there is no separate encrypted data disk and no snapshot schedule. Logical backups to S3 (section 7) are the only backup mechanism.
 
 
@@ -272,7 +296,7 @@ Conclusion: self-hosting teaches the full operational picture and meets the vari
 | Network review | manual | DB only from k3s SG; k3s nodes in public subnets with public IPs; NACL on the DB subnets added | medium | nodes: accepted risk (ADR-6) |
 | Storage review | manual | bucket private, versioned, encrypted, lifecycle set; local storage used for attachments in the cluster | low | accepted |
 | IAM review | manual | all instances use broad `LabRole` | medium | accepted (Learner Lab limitation), least-privilege policy documented in section 8 |
-| TLS | manual | HTTP only on the ALB, no HTTPS | high | **not fixed** |
+| TLS | manual | HTTPS listener with a self-signed certificate on the ALB; HTTP :80 is still served and not redirected | medium | accepted: self-signed because there is no domain; redirect and ACM certificate planned |
 | Secrets in user data | manual | DB passwords and k3s token appear in EC2 user data and Terraform state | high | **not fixed**, migration plan in section 8 |
 
 
@@ -317,10 +341,10 @@ Conclusion: self-hosting teaches the full operational picture and meets the vari
 
 ## 13. High availability, Well-Architected and cost
 
-- **Zone-failure drills:** a node drain (section 4) and a database failover (section 7) were performed, not a real zone outage. Pods are spread over two zones and the database has a standby in the second zone, so the loss of one zone is survivable for the data layer after a manual promotion; the k3s server (control plane, us-east-1a) remains a single point of failure.
+- **Zone-failure drills:** a node drain, the stop of the whole 1b worker VM (29 of 30 requests answered, one 504 as user-visible impact, section 4) and a database failover (section 7) were performed. Not done: stopping every resource of a zone at once. Pods are spread over two zones and the database has a standby in the second zone, so the loss of one zone is survivable for the data layer after a manual promotion; the k3s server (control plane, us-east-1a) remains a single point of failure.
 - **Well-Architected (one paragraph per pillar):**
   - *Operational excellence:* everything is in Terraform and Kubernetes manifests, CI runs on every push, alarms and a dashboard exist; runbooks are limited to this report.
-  - *Security:* private DB tier with security-group-only access, role separation and password policy, scans in CI, no secrets in git; weaknesses: no TLS, secrets in user data, public nodes, broad IAM role.
+  - *Security:* private DB tier with security-group-only access, role separation and password policy, scans in CI, no secrets in git; weaknesses: self-signed TLS only (no HTTP to HTTPS redirect), secrets in user data, public nodes, broad IAM role.
   - *Reliability:* HPA, zone spreading, health checks, hourly tested backups; the database has an asynchronous streaming replica in the second zone with a tested manual failover; weaknesses: no automatic promotion, single k3s server, ALB without HTTPS.
   - *Performance efficiency:* HPA scales pods on CPU; nodes are fixed, so capacity above six pods is limited by node size.
   - *Cost optimization:* small instances and lifecycle rules; the 24/7 design is more expensive than the budget (see below).
@@ -341,5 +365,5 @@ Conclusion: self-hosting teaches the full operational picture and meets the vari
 ## 14. Reflection
 
 - **Hardest problem:** the Learner Lab restrictions. The AWS provider could not create the S3 bucket because the SCP blocks `GetBucketObjectLockConfiguration`; I solved it by creating the bucket with the CLI and using a data source (ADR-5). A close second was the SSM agent on the instances: it started before the instance profile was attached and needed a reboot to register.
-- **What I would do differently / next:** put the secrets in SSM Parameter Store from the start (so user data holds no passwords), automate the failover (promotion tool and a stable DB endpoint) and prepare the replica fully in code, move the k3s nodes into private subnets, add an HTTPS listener, create the DB data disk and snapshot schedule, ship logs centrally, and deploy automatically from CI with OIDC.
+- **What I would do differently / next:** put the secrets in SSM Parameter Store from the start (so user data holds no passwords), automate the failover (promotion tool and a stable DB endpoint) and prepare the replica fully in code, move the k3s nodes into private subnets, redirect HTTP to HTTPS with a real ACM certificate, create the DB data disk and snapshot schedule, ship logs centrally, and deploy automatically from CI with OIDC.
 - **Tools and AI use:** Terraform, k3s/kubectl, PostgreSQL with credcheck, AWS CLI and console, GitHub Actions, gitleaks, Trivy, Docker. I used AI assistants (ChatGPT and Claude) as a step-by-step guide for commands and for reviewing outputs; I ran every command myself and checked the results. 
