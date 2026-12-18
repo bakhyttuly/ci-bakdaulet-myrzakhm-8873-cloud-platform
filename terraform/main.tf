@@ -262,6 +262,13 @@ resource "aws_security_group" "postgres" {
     protocol        = "tcp"
     security_groups = [aws_security_group.k3s.id]
   }
+  ingress {
+    description = "PostgreSQL replication between DB nodes"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    self        = true
+  }
 
   egress {
     from_port   = 0
